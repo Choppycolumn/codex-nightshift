@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .config import load_config
+from .config import DATA_DIR, load_config
 from .state import (
     adopt_thread,
     load_registry,
@@ -87,7 +87,7 @@ def build_state() -> dict[str, Any]:
             1 for entry in registry.values() if entry.get("enabled", True)
         ),
         "watcher_running": _lock_owner_alive(),
-        "data_dir": str(Path.home() / ".codex-nightshift"),
+        "data_dir": str(DATA_DIR),
     }
 
 

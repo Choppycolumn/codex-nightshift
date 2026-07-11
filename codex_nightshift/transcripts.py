@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import json
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Iterator
 
 from .config import CODEX_HOME
 
 TAIL_BYTES = 256 * 1024
+ANALYSIS_CACHE_SIZE = 256
 
 
 def _parse_time(value: str | None) -> datetime | None:
@@ -111,6 +114,19 @@ class SessionStatus:
     @property
     def resumable(self) -> bool:
         return self.state == "interrupted"
+
+
+@dataclass(frozen=True)
+class _TranscriptFacts:
+    last_start: tuple[datetime, str] | None
+    last_terminal: tuple[datetime, str, bool] | None
+    quota: QuotaSnapshot | None
+
+
+_ANALYSIS_CACHE: OrderedDict[
+    Path, tuple[tuple[int, int], _TranscriptFacts]
+] = OrderedDict()
+_ANALYSIS_CACHE_LOCK = Lock()
 
 
 def _rate_window(name: str, raw: dict | None) -> RateWindow:
@@ -216,17 +232,24 @@ def resolve_session(
     return matches[0]
 
 
-def analyze_session(
-    session: SessionInfo,
-    idle_min_threshold: float = 5,
-    now: datetime | None = None,
-) -> SessionStatus:
-    now = now or datetime.now(timezone.utc)
+def _transcript_facts(path: Path) -> _TranscriptFacts:
+    try:
+        stat = path.stat()
+        signature = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        signature = None
+
+    if signature is not None:
+        with _ANALYSIS_CACHE_LOCK:
+            cached = _ANALYSIS_CACHE.get(path)
+            if cached is not None and cached[0] == signature:
+                _ANALYSIS_CACHE.move_to_end(path)
+                return cached[1]
+
     last_start: tuple[datetime, str] | None = None
     last_terminal: tuple[datetime, str, bool] | None = None
     quota: QuotaSnapshot | None = None
-
-    for event in _iter_jsonl(session.transcript):
+    for event in _iter_jsonl(path):
         timestamp = _parse_time(event.get("timestamp"))
         if timestamp is None:
             continue
@@ -244,6 +267,27 @@ def analyze_session(
             last_terminal = (timestamp, event_type, has_final_answer)
         elif event_type == "turn_aborted":
             last_terminal = (timestamp, event_type, False)
+
+    facts = _TranscriptFacts(last_start, last_terminal, quota)
+    if signature is not None:
+        with _ANALYSIS_CACHE_LOCK:
+            _ANALYSIS_CACHE[path] = (signature, facts)
+            _ANALYSIS_CACHE.move_to_end(path)
+            while len(_ANALYSIS_CACHE) > ANALYSIS_CACHE_SIZE:
+                _ANALYSIS_CACHE.popitem(last=False)
+    return facts
+
+
+def analyze_session(
+    session: SessionInfo,
+    idle_min_threshold: float = 5,
+    now: datetime | None = None,
+) -> SessionStatus:
+    now = now or datetime.now(timezone.utc)
+    facts = _transcript_facts(session.transcript)
+    last_start = facts.last_start
+    last_terminal = facts.last_terminal
+    quota = facts.quota
 
     try:
         mtime = datetime.fromtimestamp(session.transcript.stat().st_mtime, timezone.utc)

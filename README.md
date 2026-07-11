@@ -165,8 +165,10 @@ When an adopted session ends with an unfinished turn, Nightshift waits until
 any exhausted usage window resets, then invokes:
 
 ```text
-codex exec --json --sandbox workspace-write --skip-git-repo-check resume <SESSION_ID> <CONTINUE_PROMPT>
+codex exec --json --sandbox workspace-write --skip-git-repo-check resume <SESSION_ID> -
 ```
+
+The continuation prompt is passed through standard input.
 
 Use strict mode if you only want automatic resume when the transcript contains
 an exhausted usage-window snapshot:
@@ -180,6 +182,16 @@ Stop managing a session:
 ```powershell
 .\codex-nightshift.cmd unadopt <SESSION_ID_OR_PREFIX>
 ```
+
+## Runtime design
+
+- Registry changes use a short cross-process transaction lock, so GUI saves and
+  watcher results cannot overwrite each other.
+- Transcript analysis is cached by file size and modification time. Live idle
+  state is still recalculated on every refresh, while unchanged JSONL files are
+  not reparsed.
+- `watch.log` records an idle heartbeat at most once per hour and rotates at
+  512 KiB with three backups. Resume attempts and failures are always logged.
 
 ## Commands
 

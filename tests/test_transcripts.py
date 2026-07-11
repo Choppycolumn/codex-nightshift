@@ -15,6 +15,7 @@ from codex_nightshift.transcripts import (  # noqa: E402
     read_session_info,
     resolve_session,
 )
+from codex_nightshift import transcripts  # noqa: E402
 
 
 def _event(ts: datetime, payload_type: str, **payload):
@@ -169,6 +170,46 @@ class TranscriptTests(unittest.TestCase):
         index.write_text("")
         self.assertEqual(resolve_session("abc", root=self.root, index_path=index).transcript, first)
         self.assertEqual(resolve_session("last", root=self.root, index_path=index).transcript, second)
+
+    def test_analysis_cache_reuses_unchanged_transcript_and_invalidates_on_write(self):
+        path = _write(
+            self.root,
+            "cached-session",
+            [_event(self.now - timedelta(hours=1), "task_started", turn_id="t1")],
+        )
+        session = read_session_info(path)
+        transcripts._ANALYSIS_CACHE.clear()
+        original = transcripts._iter_jsonl
+        calls = []
+
+        def counted(candidate):
+            calls.append(candidate)
+            return original(candidate)
+
+        transcripts._iter_jsonl = counted
+        try:
+            first = analyze_session(session, idle_min_threshold=5, now=self.now)
+            second = analyze_session(session, idle_min_threshold=5, now=self.now)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        _event(
+                            self.now - timedelta(minutes=30),
+                            "turn_aborted",
+                            turn_id="t1",
+                        )
+                    )
+                    + "\n"
+                )
+            third = analyze_session(session, idle_min_threshold=5, now=self.now)
+        finally:
+            transcripts._iter_jsonl = original
+            transcripts._ANALYSIS_CACHE.clear()
+
+        self.assertEqual(first.state, "interrupted")
+        self.assertEqual(second.state, "interrupted")
+        self.assertEqual(third.state, "stopped")
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

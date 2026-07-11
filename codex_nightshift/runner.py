@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import LOG_DIR, find_codex_cmd, load_config
 from .state import load_registry, update_thread
-from .transcripts import SessionInfo, analyze_session, latest_quota
+from .transcripts import SessionInfo, SessionStatus, analyze_session, latest_quota
 
 LIMIT_MARKERS = (
     "usage limit",
@@ -22,13 +22,34 @@ LIMIT_MARKERS = (
     "weekly limit",
 )
 WATCH_LOCK = LOG_DIR.parent / "watch.lock"
+WATCH_LOG_MAX_BYTES = 512 * 1024
+WATCH_LOG_BACKUPS = 3
+IDLE_HEARTBEAT_SEC = 3600
+
+
+def _rotate_watch_log(path: Path) -> None:
+    try:
+        if path.stat().st_size < WATCH_LOG_MAX_BYTES:
+            return
+    except OSError:
+        return
+
+    for index in range(WATCH_LOG_BACKUPS, 0, -1):
+        source = path if index == 1 else path.with_name(f"{path.name}.{index - 1}")
+        target = path.with_name(f"{path.name}.{index}")
+        if not source.exists():
+            continue
+        target.unlink(missing_ok=True)
+        source.replace(target)
 
 
 def _log(message: str) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{stamp}] {message}"
-    with (LOG_DIR / "watch.log").open("a", encoding="utf-8") as handle:
+    log_path = LOG_DIR / "watch.log"
+    _rotate_watch_log(log_path)
+    with log_path.open("a", encoding="utf-8") as handle:
         handle.write(line + "\n")
     print(line, flush=True)
 
@@ -41,6 +62,12 @@ class RunResult:
     log_path: Path
     command: list[str]
     retry_at: float | None = None
+
+    @property
+    def outcome(self) -> str:
+        if self.success:
+            return "success"
+        return "limit" if self.hit_limit else "failed"
 
 
 def _creation_flags() -> int:
@@ -183,9 +210,7 @@ def _advance_scheduled_command(
 ) -> dict[str, Any]:
     updated = dict(schedule)
     updated["last_attempt_at"] = attempted_at
-    updated["last_result"] = (
-        "success" if result.success else "limit" if result.hit_limit else "failed"
-    )
+    updated["last_result"] = result.outcome
     if result.hit_limit:
         updated["retry_after"] = result.retry_at or attempted_at + 3600
         return updated
@@ -212,126 +237,137 @@ def _advance_scheduled_command(
     return updated
 
 
-def run_cycle(dry_run: bool = False) -> tuple[int, int | None]:
-    config = load_config()
-    registry = load_registry()
-    watch = config["watch"]
-    resumed = 0
-    global_quota = latest_quota()
-    blocked_until = global_quota.blocked_until() if global_quota else None
+class _CycleRunner:
+    def __init__(self, config: dict[str, Any], dry_run: bool) -> None:
+        self.config = config
+        self.watch = config["watch"]
+        self.dry_run = dry_run
+        self.resumed = 0
+        self.global_quota = latest_quota()
+        self.blocked_until = (
+            self.global_quota.blocked_until() if self.global_quota else None
+        )
 
-    for session_id, entry in registry["threads"].items():
-        if resumed >= int(watch["max_resumes_per_cycle"]):
-            break
+    def run(self, registry: dict[str, Any]) -> tuple[int, float | None]:
+        for session_id, entry in registry["threads"].items():
+            if self.resumed >= int(self.watch["max_resumes_per_cycle"]):
+                break
+            self._process_entry(session_id, entry)
+        return self.resumed, self.blocked_until
+
+    def _block_until(self, timestamp: float | int | None) -> None:
+        if timestamp:
+            self.blocked_until = max(self.blocked_until or 0, timestamp)
+
+    def _process_entry(self, session_id: str, entry: dict[str, Any]) -> None:
         if (
             entry.get("enabled", True)
             and entry.get("last_result") == "failed"
             and entry.get("last_fingerprint")
         ):
-            if not dry_run:
+            if not self.dry_run:
                 update_thread(
                     session_id,
                     enabled=False,
                     pause_reason="previous automatic resume failed; re-enable to retry",
                 )
-            continue
+            return
         if not entry.get("enabled", True):
-            continue
+            return
         entry_retry_after = float(entry.get("retry_after", 0))
         if entry.get("last_result") == "limit" and entry_retry_after > time.time():
-            blocked_until = max(blocked_until or 0, entry_retry_after)
-            continue
+            self._block_until(entry_retry_after)
+            return
         path = Path(entry.get("transcript", ""))
         if not path.exists():
             _log(f"skipping {session_id[:8]}: transcript is missing")
-            continue
+            return
 
         session = _session_from_entry(entry)
         scheduled = entry.get("scheduled_command") or {}
-        if isinstance(scheduled, dict):
-            schedule_retry_after = float(scheduled.get("retry_after", 0))
-            if scheduled.get("enabled") and schedule_retry_after > time.time():
-                blocked_until = max(blocked_until or 0, schedule_retry_after)
-                continue
-        if isinstance(scheduled, dict) and _schedule_due(scheduled):
-            quota = global_quota
-            wait_until = quota.blocked_until() if quota else None
-            if wait_until:
-                blocked_until = max(blocked_until or 0, wait_until)
-                continue
-            last_attempt = float(scheduled.get("last_attempt_at", 0))
-            if time.time() - last_attempt < float(watch["retry_backoff_sec"]):
-                continue
+        if self._process_scheduled(session_id, session, scheduled):
+            return
+        self._process_interrupted(session_id, entry, session)
 
-            attempted_at = time.time()
-            result = resume_session(
-                session,
-                config=config,
-                dry_run=dry_run,
-                prompt=str(scheduled.get("prompt", "")),
+    def _process_scheduled(
+        self, session_id: str, session: SessionInfo, scheduled: Any
+    ) -> bool:
+        if not isinstance(scheduled, dict):
+            return False
+        schedule_retry_after = float(scheduled.get("retry_after", 0))
+        if scheduled.get("enabled") and schedule_retry_after > time.time():
+            self._block_until(schedule_retry_after)
+            return True
+        if not _schedule_due(scheduled):
+            return False
+
+        wait_until = (
+            self.global_quota.blocked_until() if self.global_quota else None
+        )
+        if wait_until:
+            self._block_until(wait_until)
+            return True
+        last_attempt = float(scheduled.get("last_attempt_at", 0))
+        if time.time() - last_attempt < float(self.watch["retry_backoff_sec"]):
+            return True
+
+        attempted_at = time.time()
+        result = resume_session(
+            session,
+            config=self.config,
+            dry_run=self.dry_run,
+            prompt=str(scheduled.get("prompt", "")),
+        )
+        self.resumed += 1
+        if self.dry_run:
+            _log("scheduled command: " + subprocess.list2cmdline(result.command))
+        else:
+            update_thread(
+                session_id,
+                scheduled_command=_advance_scheduled_command(
+                    scheduled, result, attempted_at
+                ),
+                last_result=f"scheduled-{result.outcome}",
+                last_log=str(result.log_path),
             )
-            resumed += 1
-            if dry_run:
-                _log("scheduled command: " + subprocess.list2cmdline(result.command))
-            else:
-                update_thread(
-                    session_id,
-                    scheduled_command=_advance_scheduled_command(
-                        scheduled, result, attempted_at
-                    ),
-                    last_result=(
-                        "scheduled-success"
-                        if result.success
-                        else "scheduled-limit"
-                        if result.hit_limit
-                        else "scheduled-failed"
-                    ),
-                    last_log=str(result.log_path),
-                )
-            _log(
-                f"{'would send scheduled command to' if dry_run else 'scheduled command finished for'} "
-                f"{session_id[:8]}: result={'dry-run' if dry_run else result.returncode}"
-            )
-            continue
+        _log(
+            f"{'would send scheduled command to' if self.dry_run else 'scheduled command finished for'} "
+            f"{session_id[:8]}: result={'dry-run' if self.dry_run else result.returncode}"
+        )
+        return True
 
-        status = analyze_session(session, float(watch["idle_min"]))
-        if not status.resumable:
-            continue
-        if entry.get("strict") and status.confidence != "high":
-            continue
-        if status.confidence != "high" and not config["resume"]["resume_incomplete"]:
-            continue
-        if (
-            entry.get("last_fingerprint") == status.fingerprint
-            and entry.get("last_result") != "limit"
-        ):
-            continue
+    def _process_interrupted(
+        self, session_id: str, entry: dict[str, Any], session: SessionInfo
+    ) -> None:
+        status = analyze_session(session, float(self.watch["idle_min"]))
+        if not self._should_resume(entry, status):
+            return
 
-        quota = global_quota or status.quota
+        quota = self.global_quota or status.quota
         wait_until = quota.blocked_until() if quota else None
         if wait_until:
-            blocked_until = max(blocked_until or 0, wait_until)
-            continue
+            self._block_until(wait_until)
+            return
 
         last_attempt = float(entry.get("last_attempt_at", 0))
-        if time.time() - last_attempt < float(watch["retry_backoff_sec"]):
-            continue
+        if time.time() - last_attempt < float(self.watch["retry_backoff_sec"]):
+            return
 
         attempted_at = time.time()
         result = resume_session(
             status.session,
-            config=config,
-            dry_run=dry_run,
+            config=self.config,
+            dry_run=self.dry_run,
             prompt=str(entry.get("resume_prompt", "")),
         )
-        resumed += 1
-        if dry_run:
+        self.resumed += 1
+        if self.dry_run:
             _log("command: " + subprocess.list2cmdline(result.command))
         else:
             updates: dict[str, Any] = {
                 "last_attempt_at": attempted_at,
                 "last_fingerprint": status.fingerprint,
-                "last_result": "success" if result.success else "limit" if result.hit_limit else "failed",
+                "last_result": result.outcome,
                 "last_log": str(result.log_path),
             }
             if result.hit_limit:
@@ -348,10 +384,31 @@ def run_cycle(dry_run: bool = False) -> tuple[int, int | None]:
                 **updates,
             )
         _log(
-            f"{'would resume' if dry_run else 'resume finished'} {session_id[:8]}: "
-            f"{status.reason}; result={'dry-run' if dry_run else result.returncode}"
+            f"{'would resume' if self.dry_run else 'resume finished'} {session_id[:8]}: "
+            f"{status.reason}; result={'dry-run' if self.dry_run else result.returncode}"
         )
-    return resumed, blocked_until
+
+    def _should_resume(
+        self, entry: dict[str, Any], status: SessionStatus
+    ) -> bool:
+        if not status.resumable:
+            return False
+        if entry.get("strict") and status.confidence != "high":
+            return False
+        if (
+            status.confidence != "high"
+            and not self.config["resume"]["resume_incomplete"]
+        ):
+            return False
+        return not (
+            entry.get("last_fingerprint") == status.fingerprint
+            and entry.get("last_result") != "limit"
+        )
+
+
+def run_cycle(dry_run: bool = False) -> tuple[int, float | None]:
+    engine = _CycleRunner(load_config(), dry_run)
+    return engine.run(load_registry())
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -486,6 +543,7 @@ def watch_forever(poll_sec: float = 0, dry_run: bool = False, once: bool = False
     poll = poll_sec or float(config["watch"]["poll_interval_sec"])
     grace = float(config["watch"]["reset_grace_sec"])
     _acquire_watch_lock()
+    last_idle_log_at = 0.0
     try:
         _log(f"watch started (poll={poll:.0f}s, dry_run={dry_run})")
         while True:
@@ -495,8 +553,10 @@ def watch_forever(poll_sec: float = 0, dry_run: bool = False, once: bool = False
             sleep_for = poll
             if blocked_until:
                 sleep_for = min(poll, max(1, blocked_until - time.time() + grace))
-            if resumed == 0:
+            now = time.time()
+            if resumed == 0 and now - last_idle_log_at >= IDLE_HEARTBEAT_SEC:
                 _log(f"no resumes; sleeping {sleep_for:.0f}s")
+                last_idle_log_at = now
             time.sleep(sleep_for)
     finally:
         WATCH_LOCK.unlink(missing_ok=True)

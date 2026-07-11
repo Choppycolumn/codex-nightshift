@@ -13,6 +13,22 @@ from codex_nightshift.transcripts import SessionInfo  # noqa: E402
 
 
 class RunnerTests(unittest.TestCase):
+    def test_watch_log_rotates_when_size_limit_is_reached(self):
+        original_dir = runner.LOG_DIR
+        original_limit = runner.WATCH_LOG_MAX_BYTES
+        root = Path(tempfile.mkdtemp(prefix="cn_logs_"))
+        runner.LOG_DIR = root
+        runner.WATCH_LOG_MAX_BYTES = 20
+        (root / "watch.log").write_text("x" * 20, encoding="utf-8")
+        try:
+            runner._log("watch heartbeat")
+        finally:
+            runner.LOG_DIR = original_dir
+            runner.WATCH_LOG_MAX_BYTES = original_limit
+
+        self.assertTrue((root / "watch.log.1").exists())
+        self.assertIn("watch heartbeat", (root / "watch.log").read_text(encoding="utf-8"))
+
     def test_resume_command_is_noninteractive_and_workspace_scoped(self):
         config = {
             "codex_cmd": "codex",

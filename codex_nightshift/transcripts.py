@@ -156,13 +156,25 @@ def quota_from_event(event: dict) -> QuotaSnapshot | None:
     )
 
 
+def _safe_mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
 def session_paths(root: Path | None = None) -> list[Path]:
     sessions = root or CODEX_HOME / "sessions"
     if not sessions.exists():
         return []
-    paths = list(sessions.rglob("rollout-*.jsonl"))
-    paths.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    return paths
+    found: list[tuple[float, Path]] = []
+    for path in sessions.rglob("rollout-*.jsonl"):
+        mtime = _safe_mtime(path)
+        if mtime is None:
+            continue
+        found.append((mtime, path))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in found]
 
 
 def load_titles(index_path: Path | None = None) -> dict[str, str]:
@@ -185,7 +197,10 @@ def read_session_info(path: Path, titles: dict[str, str] | None = None) -> Sessi
             session_id = payload.get("id") or session_id
             cwd = payload.get("cwd") or cwd
             break
-    mtime = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    try:
+        mtime = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    except OSError:
+        mtime = datetime.now(timezone.utc)
     title = (titles or {}).get(session_id, f"(untitled) {session_id[:8]}")
     return SessionInfo(session_id, path, cwd, title, mtime)
 
@@ -200,10 +215,15 @@ def list_recent_sessions(
     titles = load_titles(index_path)
     out = []
     for path in session_paths(root):
-        mtime = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-        if mtime < cutoff:
+        mtime = _safe_mtime(path)
+        if mtime is None:
             continue
-        out.append(read_session_info(path, titles))
+        if datetime.fromtimestamp(mtime, timezone.utc) < cutoff:
+            continue
+        try:
+            out.append(read_session_info(path, titles))
+        except OSError:
+            continue
         if len(out) >= limit:
             break
     return out

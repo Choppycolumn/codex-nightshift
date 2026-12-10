@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .config import LOG_DIR, find_codex_cmd, load_config
+from .config import LOG_DIR, coerce_extra_args, find_codex_cmd, load_config
 from .state import load_registry, update_thread
 from .transcripts import SessionInfo, SessionStatus, analyze_session, latest_quota
 
@@ -44,14 +44,32 @@ def _rotate_watch_log(path: Path) -> None:
 
 
 def _log(message: str) -> None:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{stamp}] {message}"
-    log_path = LOG_DIR / "watch.log"
-    _rotate_watch_log(log_path)
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
     print(line, flush=True)
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = LOG_DIR / "watch.log"
+        _rotate_watch_log(log_path)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        return
+
+
+def _write_resume_log(path: Path, text: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        _log(f"could not write resume log {path.name}: {exc}")
+
+
+def prompt_preview(text: str, limit: int = 160) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 1] + "…"
 
 
 @dataclass
@@ -62,6 +80,7 @@ class RunResult:
     log_path: Path
     command: list[str]
     retry_at: float | None = None
+    detail: str = ""
 
     @property
     def outcome(self) -> str:
@@ -96,19 +115,18 @@ def _retry_at_from_output(output: str, now: float | None = None) -> float | None
     return candidate.timestamp()
 
 
-def build_resume_command(
-    session_id: str, config: dict[str, Any], prompt: str = ""
-) -> list[str]:
+def build_resume_command(session_id: str, config: dict[str, Any]) -> list[str]:
     resume = config["resume"]
     command = [
         find_codex_cmd(config),
         "exec",
         "--json",
         "--sandbox",
-        resume["sandbox"],
-        "--skip-git-repo-check",
+        str(resume["sandbox"]),
     ]
-    command.extend(str(arg) for arg in resume.get("extra_args", []))
+    if resume.get("skip_git_repo_check", True) is not False:
+        command.append("--skip-git-repo-check")
+    command.extend(coerce_extra_args(resume.get("extra_args", [])))
     command.extend(["resume", session_id, "-"])
     return command
 
@@ -120,13 +138,27 @@ def resume_session(
     prompt: str = "",
 ) -> RunResult:
     config = config or load_config()
-    command = build_resume_command(session.session_id, config, prompt)
     effective_prompt = _effective_prompt(config, prompt)
     log_path = LOG_DIR / f"resume-{session.session_id[:8]}-{int(time.time())}.log"
+    try:
+        command = build_resume_command(session.session_id, config)
+    except FileNotFoundError as exc:
+        detail = str(exc)
+        if not dry_run:
+            _log(f"skipping {session.session_id[:8]}: {detail}")
+            _write_resume_log(log_path, detail + "\n")
+        return RunResult(False, False, 127, log_path, [], detail=detail)
+
+    cwd = session.cwd
+    if not Path(cwd).is_dir():
+        detail = f"working directory does not exist: {cwd}"
+        if not dry_run:
+            _log(f"skipping {session.session_id[:8]}: {detail}")
+            _write_resume_log(log_path, detail + "\n")
+        return RunResult(False, False, 126, log_path, command, detail=detail)
     if dry_run:
         return RunResult(True, False, 0, log_path, command)
 
-    cwd = session.cwd if Path(session.cwd).is_dir() else str(Path.home())
     timeout = int(config["resume"]["timeout_min"]) * 60
     _log(f"resuming {session.session_id[:8]} in {cwd}")
     try:
@@ -143,11 +175,12 @@ def resume_session(
         )
         output = (
             f"command: {json.dumps(command)}\n"
+            f"cwd: {cwd}\n"
             f"stdin_chars: {len(effective_prompt)}\n"
             f"exit: {result.returncode}\n"
             f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
         )
-        log_path.write_text(output, encoding="utf-8")
+        _write_resume_log(log_path, output)
         blob = (result.stdout + result.stderr).lower()
         hit_limit = any(marker in blob for marker in LIMIT_MARKERS)
         retry_at = _retry_at_from_output(blob) if hit_limit else None
@@ -160,11 +193,11 @@ def resume_session(
             retry_at,
         )
     except subprocess.TimeoutExpired as exc:
-        log_path.write_text(f"timeout after {timeout}s\n{exc}", encoding="utf-8")
-        return RunResult(False, False, 124, log_path, command)
+        _write_resume_log(log_path, f"timeout after {timeout}s\n{exc}")
+        return RunResult(False, False, 124, log_path, command, detail=f"timed out after {timeout}s")
     except OSError as exc:
-        log_path.write_text(f"launch error: {exc}\n", encoding="utf-8")
-        return RunResult(False, False, 127, log_path, command)
+        _write_resume_log(log_path, f"launch error: {exc}\n")
+        return RunResult(False, False, 127, log_path, command, detail=f"launch error: {exc}")
 
 
 def _session_from_entry(entry: dict[str, Any]) -> SessionInfo:
@@ -213,10 +246,16 @@ def _advance_scheduled_command(
     updated["last_result"] = result.outcome
     if result.hit_limit:
         updated["retry_after"] = result.retry_at or attempted_at + 3600
+        updated.pop("error", None)
         return updated
 
     updated.pop("retry_after", None)
+    if not result.success:
+        updated["enabled"] = False
+        updated["error"] = result.detail or f"exit code {result.returncode}"
+        return updated
 
+    updated.pop("error", None)
     repeat = str(updated.get("repeat", "once"))
     if repeat == "once":
         updated["enabled"] = False
@@ -320,7 +359,7 @@ class _CycleRunner:
         )
         self.resumed += 1
         if self.dry_run:
-            _log("scheduled command: " + subprocess.list2cmdline(result.command))
+            self._log_plan(result, str(scheduled.get("prompt", "")))
         else:
             update_thread(
                 session_id,
@@ -330,9 +369,15 @@ class _CycleRunner:
                 last_result=f"scheduled-{result.outcome}",
                 last_log=str(result.log_path),
             )
+        if self.dry_run and not result.success:
+            action = "would skip scheduled command for"
+        elif self.dry_run:
+            action = "would send scheduled command to"
+        else:
+            action = "scheduled command finished for"
         _log(
-            f"{'would send scheduled command to' if self.dry_run else 'scheduled command finished for'} "
-            f"{session_id[:8]}: result={'dry-run' if self.dry_run else result.returncode}"
+            f"{action} {session_id[:8]}: "
+            f"result={'dry-run' if self.dry_run else result.returncode}"
         )
         return True
 
@@ -362,7 +407,7 @@ class _CycleRunner:
         )
         self.resumed += 1
         if self.dry_run:
-            _log("command: " + subprocess.list2cmdline(result.command))
+            self._log_plan(result, str(entry.get("resume_prompt", "")))
         else:
             updates: dict[str, Any] = {
                 "last_attempt_at": attempted_at,
@@ -377,14 +422,21 @@ class _CycleRunner:
             if not result.success and not result.hit_limit:
                 updates["enabled"] = False
                 updates["pause_reason"] = (
-                    f"automatic resume failed with exit code {result.returncode}"
+                    result.detail
+                    or f"automatic resume failed with exit code {result.returncode}"
                 )
             update_thread(
                 session_id,
                 **updates,
             )
+        if self.dry_run and not result.success:
+            action = "would skip"
+        elif self.dry_run:
+            action = "would resume"
+        else:
+            action = "resume finished"
         _log(
-            f"{'would resume' if self.dry_run else 'resume finished'} {session_id[:8]}: "
+            f"{action} {session_id[:8]}: "
             f"{status.reason}; result={'dry-run' if self.dry_run else result.returncode}"
         )
 
@@ -404,6 +456,15 @@ class _CycleRunner:
             entry.get("last_fingerprint") == status.fingerprint
             and entry.get("last_result") != "limit"
         )
+
+    def _log_plan(self, result: RunResult, prompt: str) -> None:
+        rendered = subprocess.list2cmdline(result.command) if result.command else "(no command)"
+        _log("command: " + rendered)
+        preview = prompt_preview(_effective_prompt(self.config, prompt))
+        if preview:
+            _log(f"stdin: {preview}")
+        if not result.success:
+            _log(f"would not run: {result.detail or result.returncode}")
 
 
 def run_cycle(dry_run: bool = False) -> tuple[int, float | None]:
@@ -481,16 +542,12 @@ def _read_watch_lock() -> tuple[int, float | None]:
 
 def _lock_owner_alive() -> bool:
     pid, started_at = _read_watch_lock()
-    if not pid or not _pid_is_alive(pid):
+    if not pid or not _pid_is_alive(pid) or started_at is None:
         return False
     if os.name != "nt":
         return True
     actual = _process_started_at(pid)
-    return (
-        started_at is not None
-        and actual is not None
-        and abs(actual - started_at) < 2
-    )
+    return actual is not None and abs(actual - started_at) < 2
 
 
 def stop_lock_owner() -> bool:

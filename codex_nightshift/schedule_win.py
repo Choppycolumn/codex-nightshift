@@ -40,16 +40,7 @@ def _run_ps(command: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def install(start_now: bool = False) -> tuple[bool, str]:
-    if os.name != "nt":
-        return False, "background task installation is currently Windows-only"
-    if start_now:
-        from .runner import stop_lock_owner
-
-        stop_lock_owner()
-        _cleanup_stale_watch_lock()
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+def install_command(start_now: bool = False) -> str:
     task = _quote_ps(TASK_NAME)
     python = _quote_ps(_background_python())
     root = _quote_ps(_repo_root())
@@ -59,7 +50,7 @@ def install(start_now: bool = False) -> tuple[bool, str]:
         if start_now
         else ""
     )
-    command = (
+    return (
         f"$action = New-ScheduledTaskAction -Execute '{python}' "
         f"-Argument '-m codex_nightshift watch' -WorkingDirectory '{root}';"
         "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME;"
@@ -74,6 +65,19 @@ def install(start_now: bool = False) -> tuple[bool, str]:
         f"{start}"
         "Write-Output 'installed'"
     )
+
+
+def install(start_now: bool = False) -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "background task installation is currently Windows-only"
+    if start_now:
+        from .runner import stop_lock_owner
+
+        stop_lock_owner()
+        _cleanup_stale_watch_lock()
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    command = install_command(start_now)
     result = _run_ps(command)
     if result.returncode == 0 and "installed" in result.stdout:
         suffix = " and started" if start_now else ""

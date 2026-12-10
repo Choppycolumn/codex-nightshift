@@ -80,6 +80,10 @@ def build_state() -> dict[str, Any]:
         }
     from .runner import _lock_owner_alive
 
+    resume_cfg = config.get("resume") or {}
+    sandbox = resume_cfg.get("sandbox")
+    if not isinstance(sandbox, str) or not sandbox.strip():
+        sandbox = "workspace-write"
     return {
         "quota": quota_data,
         "sessions": sessions,
@@ -88,6 +92,10 @@ def build_state() -> dict[str, Any]:
         ),
         "watcher_running": _lock_owner_alive(),
         "data_dir": str(DATA_DIR),
+        "resume_policy": {
+            "sandbox": sandbox.strip(),
+            "skip_git_repo_check": resume_cfg.get("skip_git_repo_check", True) is not False,
+        },
     }
 
 

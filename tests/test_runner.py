@@ -42,11 +42,28 @@ class RunnerTests(unittest.TestCase):
         runner.find_codex_cmd = lambda config: "codex"
         try:
             command = runner.build_resume_command("session-1", config)
+            config["resume"]["skip_git_repo_check"] = False
+            config["resume"]["extra_args"] = "--profile work"
+            checked = runner.build_resume_command("session-1", config)
         finally:
             runner.find_codex_cmd = original
-        self.assertEqual(command[:3], ["codex", "exec", "--json"])
-        self.assertIn("workspace-write", command)
-        self.assertEqual(command[-3:], ["resume", "session-1", "-"])
+        self.assertEqual(
+            command,
+            [
+                "codex",
+                "exec",
+                "--json",
+                "--sandbox",
+                "workspace-write",
+                "--skip-git-repo-check",
+                "resume",
+                "session-1",
+                "-",
+            ],
+        )
+        self.assertNotIn("--skip-git-repo-check", checked)
+        self.assertIn("--profile", checked)
+        self.assertIn("work", checked)
 
     def test_task_prompt_overrides_default_and_blank_falls_back(self):
         config = {
@@ -468,6 +485,176 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(prompts, ["Check CI and report back."])
         self.assertFalse(updates["scheduled_command"]["enabled"])
         self.assertEqual(updates["last_result"], "scheduled-success")
+
+    def test_failed_scheduled_command_is_not_consumed(self):
+        descriptor, name = tempfile.mkstemp(prefix="cn_transcript_", suffix=".jsonl")
+        os.close(descriptor)
+        transcript = Path(name)
+        config = {
+            "watch": {
+                "max_resumes_per_cycle": 1,
+                "idle_min": 5,
+                "retry_backoff_sec": 0,
+            },
+            "resume": {"resume_incomplete": True, "prompt": "continue"},
+        }
+        registry = {
+            "threads": {
+                "session-1": {
+                    "session_id": "session-1",
+                    "transcript": str(transcript),
+                    "cwd": str(transcript.parent),
+                    "title": "test",
+                    "enabled": True,
+                    "scheduled_command": {
+                        "enabled": True,
+                        "run_at": "2000-01-01T00:00",
+                        "repeat": "daily",
+                        "prompt": "Check CI and report back.",
+                    },
+                }
+            }
+        }
+        updates = {}
+        originals = {
+            "load_config": runner.load_config,
+            "load_registry": runner.load_registry,
+            "latest_quota": runner.latest_quota,
+            "analyze_session": runner.analyze_session,
+            "resume_session": runner.resume_session,
+            "update_thread": runner.update_thread,
+        }
+        runner.load_config = lambda: config
+        runner.load_registry = lambda: registry
+        runner.latest_quota = lambda: None
+        runner.analyze_session = lambda *args, **kwargs: self.fail("failed schedule still advanced")
+        runner.resume_session = lambda *args, **kwargs: runner.RunResult(
+            False,
+            False,
+            1,
+            transcript.with_suffix(".log"),
+            ["codex", "resume"],
+            detail="exit code 1",
+        )
+        runner.update_thread = lambda session_id, **kwargs: updates.update(kwargs)
+        try:
+            resumed, _ = runner.run_cycle()
+        finally:
+            for attr, value in originals.items():
+                setattr(runner, attr, value)
+            transcript.unlink(missing_ok=True)
+        schedule = updates["scheduled_command"]
+        self.assertEqual(resumed, 1)
+        self.assertFalse(schedule["enabled"])
+        self.assertEqual(schedule["run_at"], "2000-01-01T00:00")
+        self.assertEqual(schedule["repeat"], "daily")
+        self.assertEqual(schedule["error"], "exit code 1")
+        self.assertEqual(updates["last_result"], "scheduled-failed")
+
+    def test_missing_directory_does_not_fall_back_to_home(self):
+        descriptor, name = tempfile.mkstemp(prefix="cn_transcript_", suffix=".jsonl")
+        os.close(descriptor)
+        transcript = Path(name)
+        missing = transcript.parent / "missing-project"
+        session = SessionInfo(
+            "session-1",
+            transcript,
+            str(missing),
+            "test",
+            datetime.now(timezone.utc),
+        )
+        config = {
+            "watch": {
+                "max_resumes_per_cycle": 1,
+                "idle_min": 5,
+                "retry_backoff_sec": 0,
+            },
+            "resume": {
+                "sandbox": "workspace-write",
+                "prompt": "continue",
+                "extra_args": [],
+                "timeout_min": 1,
+                "resume_incomplete": True,
+            },
+        }
+        registry = {
+            "threads": {
+                "session-1": {
+                    "session_id": "session-1",
+                    "transcript": str(transcript),
+                    "cwd": str(missing),
+                    "title": "test",
+                    "enabled": True,
+                }
+            }
+        }
+        status = SimpleNamespace(
+            resumable=True,
+            confidence="high",
+            reason="quota exhausted",
+            session=session,
+            fingerprint="fp",
+            quota=None,
+        )
+        updates = {}
+        originals = {
+            "load_config": runner.load_config,
+            "load_registry": runner.load_registry,
+            "latest_quota": runner.latest_quota,
+            "analyze_session": runner.analyze_session,
+            "find_codex_cmd": runner.find_codex_cmd,
+            "update_thread": runner.update_thread,
+            "run": runner.subprocess.run,
+        }
+        runner.load_config = lambda: config
+        runner.load_registry = lambda: registry
+        runner.latest_quota = lambda: None
+        runner.analyze_session = lambda *args, **kwargs: status
+        runner.find_codex_cmd = lambda config: "codex"
+        runner.update_thread = lambda session_id, **kwargs: updates.update(kwargs)
+        runner.subprocess.run = lambda *args, **kwargs: self.fail("codex was launched")
+        try:
+            resumed, _ = runner.run_cycle()
+        finally:
+            for attr, value in originals.items():
+                setattr(runner, attr, value)
+            transcript.unlink(missing_ok=True)
+        self.assertEqual(resumed, 1)
+        self.assertFalse(updates["enabled"])
+        self.assertIn("does not exist", updates["pause_reason"])
+        self.assertIn(str(missing), updates["pause_reason"])
+
+    def test_missing_codex_cli_pauses_instead_of_crashing(self):
+        descriptor, name = tempfile.mkstemp(prefix="cn_transcript_", suffix=".jsonl")
+        os.close(descriptor)
+        transcript = Path(name)
+        session = SessionInfo(
+            "session-1",
+            transcript,
+            str(transcript.parent),
+            "test",
+            datetime.now(timezone.utc),
+        )
+        config = {
+            "resume": {
+                "sandbox": "workspace-write",
+                "prompt": "continue",
+                "extra_args": [],
+                "timeout_min": 1,
+            }
+        }
+        original = runner.find_codex_cmd
+        runner.find_codex_cmd = lambda config: (_ for _ in ()).throw(
+            FileNotFoundError("Codex CLI was not found")
+        )
+        try:
+            result = runner.resume_session(session, config=config)
+        finally:
+            runner.find_codex_cmd = original
+            transcript.unlink(missing_ok=True)
+        self.assertFalse(result.success)
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("not found", result.detail.lower())
 
 
 if __name__ == "__main__":

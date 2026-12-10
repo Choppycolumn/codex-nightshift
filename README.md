@@ -36,28 +36,42 @@ command line, so the GUI does not impose a character limit. Background child
 processes are launched without console windows.
 
 Scheduled commands are handled by the same background watcher. At the selected
-time, Nightshift runs:
+time, Nightshift runs the same resume command as interruption recovery. The
+scheduled text is sent on standard input, not as a shell argument:
 
 ```text
-codex exec --json --sandbox workspace-write --skip-git-repo-check resume <SESSION_ID> <SCHEDULED_COMMAND>
+codex exec --json --sandbox workspace-write --skip-git-repo-check resume <SESSION_ID> -
 ```
 
 This is separate from interruption recovery. It can run even if the conversation
 is currently complete, because the point is to intentionally give that
 conversation a new instruction at a specific time. If a usage window is
-exhausted, the command waits for the reset instead of burning retries.
+exhausted, the command waits for the reset instead of burning retries. Any
+other failure turns that schedule off and leaves the time and text in place,
+so a transient error does not look like a completed run. Turn the schedule
+back on to retry. Interruption recovery for the same conversation keeps going.
 
 When Codex returns an explicit usage-limit error, Nightshift parses the reported
 "try again" time and waits until then. Other resume failures pause that task
 after the first failed attempt; toggle automatic execution back on to retry.
 
-It is intentionally conservative:
+It is intentionally conservative about which sessions it touches, and explicit
+about what an adopted session is allowed to do:
 
 - It only manages sessions you explicitly adopt.
 - It never sends warm-up prompts.
 - Passive monitoring only reads local JSONL transcripts and consumes no tokens.
-- Resumed work runs with the `workspace-write` sandbox by default.
-- `--dry-run` shows what would happen without invoking Codex.
+- A resume runs in that session's original working directory. The default
+  sandbox is `workspace-write`, so Codex can create and edit files there.
+  `resume.sandbox` can be changed; `read-only` will not be able to finish work
+  that needs to write files.
+- `--skip-git-repo-check` is on by default, so a resume also runs when that
+  directory is not a git repository. Set `resume.skip_git_repo_check` to
+  `false` to let the Codex CLI refuse those directories.
+- If the working directory is missing, Nightshift pauses the task instead of
+  running in your home directory.
+- `--dry-run` shows the command and a preview of the standard-input prompt
+  without invoking Codex.
 
 Codex Nightshift reads the local session transcripts under `~/.codex/sessions`.
 Those transcripts contain the session ID, original working directory, turn
@@ -92,8 +106,10 @@ tasks you explicitly enabled.
 ## Install
 
 Python 3.10 or newer and an executable Codex CLI are required. On Windows,
-Nightshift automatically checks the Codex App-managed CLI under
-`%LOCALAPPDATA%\OpenAI\Codex\bin` before falling back to `PATH`.
+Nightshift checks the Codex App-managed CLI under
+`%LOCALAPPDATA%\OpenAI\Codex\bin` first, then `%APPDATA%\npm`, then `PATH`.
+An explicit `codex_cmd` always wins, so a stale npm shim does not shadow the
+App CLI when both are installed.
 
 ```powershell
 # Install Codex Nightshift from this directory.
@@ -162,13 +178,18 @@ After upgrading this source tree, run `background install --start-now` or use
 the GUI's background button once so the watcher process reloads the new code.
 
 When an adopted session ends with an unfinished turn, Nightshift waits until
-any exhausted usage window resets, then invokes:
+any exhausted usage window resets, then invokes Codex in that session's
+working directory. With the default configuration the command is:
 
 ```text
 codex exec --json --sandbox workspace-write --skip-git-repo-check resume <SESSION_ID> -
 ```
 
-The continuation prompt is passed through standard input.
+The continuation prompt is passed through standard input. `workspace-write`
+means the resumed turn can edit files in that directory, including when the
+directory is not a git checkout. Adoption is the confirmation for that.
+`codex-nightshift adopt` prints the directory and sandbox before the watcher
+runs, and `watch --dry-run` prints the command it would use.
 
 Use strict mode if you only want automatic resume when the transcript contains
 an exhausted usage-window snapshot:
@@ -193,6 +214,44 @@ Stop managing a session:
 - `watch.log` records an idle heartbeat at most once per hour and rotates at
   512 KiB with three backups. Resume attempts and failures are always logged.
 
+## Configuration
+
+`codex-nightshift config` writes `~/.codex-nightshift/config.json`. Missing
+keys use the defaults below. Invalid numbers and types fall back to those
+defaults instead of crashing the watcher. `resume.extra_args` must be a list
+of strings; a single string is split on whitespace.
+
+```json
+{
+  "codex_cmd": "",
+  "watch": {
+    "poll_interval_sec": 60,
+    "idle_min": 5,
+    "lookback_days": 14,
+    "retry_backoff_sec": 300,
+    "reset_grace_sec": 20,
+    "max_resumes_per_cycle": 1
+  },
+  "resume": {
+    "prompt": "The previous turn was interrupted. Continue from where you left off, verify the current repository state, and finish the remaining work.",
+    "sandbox": "workspace-write",
+    "skip_git_repo_check": true,
+    "timeout_min": 240,
+    "resume_incomplete": true,
+    "extra_args": []
+  }
+}
+```
+
+`sandbox` is passed through to `codex exec --sandbox`. `workspace-write` is
+the default because finishing an interrupted turn usually has to edit the
+repository. `read-only` and `danger-full-access` are also accepted by current
+Codex CLIs; the latter is broader than this tool needs. Leave
+`skip_git_repo_check` true unless every adopted session lives in a git
+checkout and you want Codex itself to reject the others.
+
+`doctor` prints the sandbox and whether the git repository check is skipped.
+
 ## Commands
 
 | Command | Purpose |
@@ -213,8 +272,16 @@ Stop managing a session:
 
 An idle unfinished turn is not always caused by a usage limit. It may also mean
 the App was closed, the machine restarted, or the user deliberately stopped a
-turn. Explicit adoption is the consent boundary. Use `--strict` when false
-positives are unacceptable.
+turn. Explicit adoption is the confirmation to resume that session. Use
+`--strict` when false positives are unacceptable.
+
+Adopting the wrong session matters because the default resume can edit files
+in that session's working directory, and it does so even when the directory is
+not a git repository. Turn automatic execution off, or `unadopt` the session,
+to stop that. Nightshift does not fall back to your home directory when the
+recorded directory is gone; it pauses the task and records the reason. The
+dashboard shows the full directory on each task, and `status` shows a pause
+reason when automatic execution is off.
 
 Codex resumes at the conversation level, not from the exact interrupted token.
 The continuation prompt asks Codex to inspect current repository state before

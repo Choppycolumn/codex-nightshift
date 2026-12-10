@@ -211,6 +211,18 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(third.state, "stopped")
         self.assertEqual(len(calls), 2)
 
+    def test_broken_transcript_does_not_break_session_scan(self):
+        real = _write(self.root, "real-session", [_complete(self.now)])
+        broken = real.parent / "rollout-test-broken.jsonl"
+        broken.symlink_to(real.parent / "does-not-exist.jsonl")
+        paths = transcripts.session_paths(self.root)
+        self.assertIn(real, paths)
+        self.assertNotIn(broken, paths)
+        listed = transcripts.list_recent_sessions(
+            days=30, root=self.root, index_path=self.root / "missing-index.jsonl"
+        )
+        self.assertEqual([item.transcript for item in listed], [real])
+
 
 if __name__ == "__main__":
     unittest.main()

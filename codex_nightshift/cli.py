@@ -69,6 +69,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         strict = " strict" if entry.get("strict") else ""
         print(f"  {entry['session_id'][:8]}  {state}{strict}  {entry.get('title', '')[:60]}")
         print(f"            {reason}")
+        if not entry.get("enabled", True):
+            print(
+                "            paused: "
+                + str(entry.get("pause_reason") or "automatic execution is off")
+            )
+        schedule = entry.get("scheduled_command") or {}
+        if isinstance(schedule, dict) and schedule.get("error"):
+            print(f"            schedule failed: {schedule['error']}")
     return 0
 
 
@@ -98,10 +106,18 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     adopt_thread(session.session_id, session.transcript, session.cwd, session.title, args.strict)
+    config = load_config()
+    sandbox = config["resume"]["sandbox"]
     print(f"adopted {session.session_id}")
-    print(f"  title:  {session.title}")
-    print(f"  mode:   {'limit-only' if args.strict else 'limit + idle unfinished turns'}")
-    print("  start:  codex-nightshift watch --dry-run")
+    print(f"  title:   {session.title}")
+    print(f"  cwd:     {session.cwd}")
+    print(f"  sandbox: {sandbox}")
+    if config["resume"]["skip_git_repo_check"]:
+        print("  note:    resume may edit files in that directory, even when it is not a git repo")
+    else:
+        print("  note:    resume may edit files in that directory; a non-git directory will be refused")
+    print(f"  mode:    {'limit-only' if args.strict else 'limit + idle unfinished turns'}")
+    print("  start:   codex-nightshift watch --dry-run")
     return 0
 
 
@@ -129,7 +145,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
-    from .runner import resume_session, run_cycle
+    from .runner import prompt_preview, resume_session, run_cycle
 
     if not args.session:
         resumed, blocked = run_cycle(dry_run=args.dry_run)
@@ -142,9 +158,16 @@ def cmd_resume(args: argparse.Namespace) -> int:
     except LookupError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    result = resume_session(session, dry_run=args.dry_run)
+    config = load_config()
+    result = resume_session(session, config=config, dry_run=args.dry_run)
     print("command: " + subprocess.list2cmdline(result.command))
-    if not args.dry_run:
+    if args.dry_run:
+        preview = prompt_preview(str(config["resume"]["prompt"]))
+        if preview:
+            print(f"stdin: {preview}")
+        if result.detail:
+            print(f"would not run: {result.detail}")
+    else:
         print(f"exit: {result.returncode}; log: {result.log_path}")
     return 0 if result.success else 1
 
@@ -174,10 +197,17 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    config = load_config()
+    resume = config["resume"]
     print(f"data dir:   {DATA_DIR}")
     print(f"config:     {CONFIG_PATH}")
+    print(f"sandbox:    {resume['sandbox']}")
+    print(
+        "git check:  "
+        + ("skipped" if resume["skip_git_repo_check"] else "required")
+    )
     try:
-        command = find_codex_cmd(load_config())
+        command = find_codex_cmd(config)
         print(f"codex cmd:  {command}")
         result = subprocess.run(
             [command, "--version"], capture_output=True, text=True, timeout=15

@@ -72,9 +72,20 @@ function isTaskFormActive() {
   );
 }
 
+function policyText(policy) {
+  const sandbox = policy?.sandbox || "workspace-write";
+  const writes = sandbox === "read-only" ? "不会改写其中的文件" : "可以改写其中的文件";
+  const git = policy?.skip_git_repo_check === false
+    ? "目录不是 git 仓库时，Codex 会拒绝执行。"
+    : "目录不是 git 仓库时也会执行。";
+  return `开启自动执行后，续跑会在该任务原来的工作目录里运行。沙箱为 ${sandbox}，${writes}。${git}工作目录不存在时会暂停，不会改跑到主目录。`;
+}
+
 function render(options = {}) {
   quotaCard("primary", state.quota?.primary);
   quotaCard("secondary", state.quota?.secondary);
+  const policy = $("resume-policy");
+  if (policy) policy.textContent = policyText(state.resume_policy);
   $("adopted-count").textContent = state.adopted_count ?? 0;
   $("watcher-dot").classList.toggle("on", Boolean(state.watcher_running));
   $("watcher-label").textContent = state.watcher_running ? "后台守护正在运行" : "后台守护未运行";
@@ -98,7 +109,18 @@ function taskHtml(item) {
   const resumePrompt = draft.resume_prompt ?? item.resume_prompt;
   const interruptedLabel = item.confidence === "high" ? "异常中断" : "可能中断";
   const statusLabel = { active: "执行中", complete: "已完成", stopped: "已停止", interrupted: interruptedLabel }[item.state] || item.state;
-  const lastResult = item.last_result ? `<span class="badge">上次续跑 ${esc(item.last_result)}</span>` : "";
+  const resultLabel = {
+    success: "续跑成功",
+    failed: "续跑失败",
+    limit: "续跑遇到额度",
+    "scheduled-success": "定时命令已执行",
+    "scheduled-failed": "定时命令失败",
+    "scheduled-limit": "定时命令等待额度",
+  }[item.last_result] || item.last_result;
+  const lastResult = resultLabel ? `<span class="badge">上次结果 ${esc(resultLabel)}</span>` : "";
+  const scheduleError = !draft.scheduled_command && schedule.error
+    ? `<span class="badge interrupted">定时命令失败：${esc(schedule.error)}</span>`
+    : "";
   const pausedBadge = item.paused ? `<span class="badge interrupted">自动暂停：${esc(item.pause_reason || "续跑失败")}</span>` : "";
   const scheduleBadge = schedule.enabled ? `<span class="badge">计划 ${esc(schedule.run_at)}</span>` : "";
   return `
@@ -107,12 +129,13 @@ function taskHtml(item) {
         <h3 class="task-title" title="${esc(item.title)}">${esc(item.title)}</h3>
         <div class="task-meta">
           <span class="badge ${esc(item.state)}">${esc(statusLabel)}</span>
-          <span>${esc(item.project)}</span>
+          <span class="cwd" title="${esc(item.cwd)}">${esc(item.cwd)}</span>
           <span>${esc(item.last_active)}</span>
           <span>${esc(item.short_id)}</span>
           ${lastResult}
           ${pausedBadge}
           ${scheduleBadge}
+          ${scheduleError}
         </div>
       </div>
       <div class="controls">

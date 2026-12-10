@@ -30,6 +30,7 @@ button, input, select, textarea { font: inherit; }
 h1 { margin: 0; font-size: clamp(38px, 6vw, 70px); letter-spacing: -.065em; line-height: .95; }
 h2 { margin: 0; font-size: 28px; letter-spacing: -.035em; }
 .subtitle { max-width: 580px; margin: 18px 0 0; color: var(--muted); font-size: 16px; line-height: 1.7; }
+.policy { max-width: 760px; margin: 12px 0 0; color: var(--muted); font-size: 13px; line-height: 1.65; }
 
 .watcher-card, .quota-card, .panel {
   border: 1px solid rgba(137,150,170,.18);
@@ -98,6 +99,7 @@ h2 { margin: 0; font-size: 28px; letter-spacing: -.035em; }
 .task.is-auto { border-color: rgba(120,240,192,.22); background: linear-gradient(90deg, rgba(120,240,192,.08), rgba(21,29,43,.72) 35%); }
 .task-title { overflow: hidden; margin: 0 0 8px; font-size: 16px; font-weight: 750; text-overflow: ellipsis; white-space: nowrap; }
 .task-meta { display: flex; flex-wrap: wrap; gap: 8px 13px; color: var(--muted); font-size: 12px; }
+.cwd { max-width: min(100%, 420px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge { border-radius: 99px; padding: 3px 7px; color: #b8c5d8; background: #202a3a; }
 .badge.active { color: #a7d9ff; background: rgba(85,189,248,.13); }
 .badge.stopped { color: #d0c4ff; background: rgba(151,124,255,.12); }

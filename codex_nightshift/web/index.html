@@ -13,6 +13,7 @@
         <p class="eyebrow">CODEX NIGHTSHIFT</p>
         <h1>任务接管中心</h1>
         <p class="subtitle">选择哪些 Codex 任务在中断后自动继续，也可以定时向指定对话下达命令。</p>
+        <p id="resume-policy" class="policy">开启自动执行后，续跑会在该任务原来的工作目录里运行。默认沙箱是 workspace-write，可以改写其中的文件；目录不是 git 仓库时也会执行。工作目录不存在时会暂停，不会改跑到主目录。</p>
       </div>
       <div class="watcher-card">
         <div class="status-line"><span id="watcher-dot" class="dot"></span><span id="watcher-label">读取中</span></div>

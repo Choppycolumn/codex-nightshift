@@ -70,6 +70,8 @@ class WebUiTests(unittest.TestCase):
             "Send a nightly report.",
         )
         self.assertEqual(state["quota"]["primary"]["used"], 75)
+        self.assertEqual(state["resume_policy"]["sandbox"], "workspace-write")
+        self.assertTrue(state["resume_policy"]["skip_git_repo_check"])
 
     def test_auto_toggle_adopts_or_removes(self):
         session = SimpleNamespace(
